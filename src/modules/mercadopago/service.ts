@@ -1,6 +1,5 @@
 import {
   AbstractPaymentProvider,
-  BigNumber,
   PaymentActions,
   PaymentSessionStatus,
 } from "@medusajs/framework/utils"
@@ -29,6 +28,7 @@ import type {
 import crypto from "crypto"
 import { MercadoPagoConfig, Payment, PaymentRefund } from "mercadopago"
 import type { MercadoPagoOptions, MercadoPagoPaymentData } from "./types"
+import { webhookReconciliation } from "./webhook"
 import {
   mapMPStatusToMedusa,
   isOxxoPayment,
@@ -66,6 +66,7 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
 
     this.client_ = new MercadoPagoConfig({
       accessToken: options.accessToken,
+      options: { timeout: 5000 },
     })
     this.payment_ = new Payment(this.client_)
     this.refund_ = new PaymentRefund(this.client_)
@@ -123,11 +124,7 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
       paymentBody.date_of_expiration = getOxxoExpirationDate()
     }
 
-    // Optional notification URL for webhooks
-    if (data?.notification_url) {
-      paymentBody.notification_url = data.notification_url as string
-    }
-
+    // Mercado Pago delivers to the server-owned URL configured in its webhooks dashboard.
     try {
       const idempotencyKey =
         (context?.idempotency_key as string) || crypto.randomUUID()
@@ -169,14 +166,9 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
         status: mapMPStatusToMedusa(mpPayment.status || "pending"),
         data: responseData as unknown as Record<string, unknown>,
       }
-    } catch (error: any) {
-      const detail = error.cause
-        ? JSON.stringify(error.cause)
-        : JSON.stringify(error, Object.getOwnPropertyNames(error))
-      this.logger_.error(`MercadoPago initiatePayment error detail: ${detail}`)
-      throw new Error(
-        `MercadoPago initiatePayment failed: ${detail}`
-      )
+    } catch {
+      this.logger_.error("MercadoPago initiatePayment failed")
+      throw new Error("MercadoPago initiatePayment failed")
     }
   }
 
@@ -200,10 +192,8 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
           mp_status: mpPayment.status,
         },
       }
-    } catch (error: any) {
-      throw new Error(
-        `MercadoPago authorizePayment failed: ${error.message || error}`
-      )
+    } catch {
+      throw new Error("MercadoPago authorizePayment failed")
     }
   }
 
@@ -216,27 +206,28 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
       throw new Error("No MercadoPago payment ID to capture")
     }
 
-    // Offline payments (OXXO/SPEI) auto-capture when customer pays
-    if (isOfflinePayment(input.data)) {
-      return { data: input.data }
-    }
-
     try {
+      // Webhooks reconcile funds already captured by Mercado Pago. Normal admin
+      // capture still uses the provider, with Medusa's capture idempotency key.
+      const current = await this.payment_.get({ id: String(mpPaymentId) })
+      if (current.status === "approved") {
+        return { data: { ...input.data, mp_status: "approved", captured: true } }
+      }
+      if (webhookReconciliation.getStore() || isOfflinePayment(input.data) ||
+          current.status !== "authorized") {
+        throw new Error("Payment has not been captured by Mercado Pago")
+      }
+
       const captured = await this.payment_.capture({
         id: String(mpPaymentId),
+        requestOptions: { idempotencyKey: input.context?.idempotency_key },
       })
-
-      return {
-        data: {
-          ...(input.data || {}),
-          mp_status: captured.status,
-          captured: true,
-        },
+      if (captured.status !== "approved") {
+        throw new Error("Mercado Pago did not confirm capture")
       }
-    } catch (error: any) {
-      throw new Error(
-        `MercadoPago capturePayment failed: ${error.message || error}`
-      )
+      return { data: { ...input.data, mp_status: captured.status, captured: true } }
+    } catch {
+      throw new Error("MercadoPago capturePayment failed")
     }
   }
 
@@ -282,6 +273,9 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
   async cancelPayment(
     input: CancelPaymentInput
   ): Promise<CancelPaymentOutput> {
+    if (webhookReconciliation.getStore()) {
+      throw new Error("Webhook cancellation requires financial reconciliation")
+    }
     const mpPaymentId = input.data?.id as string | number | undefined
 
     if (!mpPaymentId) {
@@ -374,101 +368,11 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
   }
 
   async getWebhookActionAndData(
-    payload: ProviderWebhookPayload["payload"]
+    _payload: ProviderWebhookPayload["payload"]
   ): Promise<WebhookActionResult> {
-    const { data, rawData, headers } = payload
-    const webhookData = data as Record<string, any>
-
-    // MP webhook sends { action: "payment.updated", data: { id: "123" } }
-    // or { type: "payment", data: { id: "123" } }
-    const paymentId =
-      webhookData?.data?.id || webhookData?.id
-
-    if (!paymentId) {
-      return { action: PaymentActions.NOT_SUPPORTED }
-    }
-
-    try {
-      // Fetch full payment details from MP
-      const mpPayment = await this.payment_.get({ id: String(paymentId) })
-
-      const sessionId = mpPayment.metadata?.session_id as string | undefined
-
-      if (!sessionId) {
-        this.logger_.info(
-          `MercadoPago webhook: no session_id in metadata for payment ${paymentId}`
-        )
-        return { action: PaymentActions.NOT_SUPPORTED }
-      }
-
-      const amount = new BigNumber(mpPayment.transaction_amount || 0)
-
-      switch (mpPayment.status) {
-        case "approved":
-          // For offline payments (OXXO/SPEI), the payment is captured
-          // immediately when the customer pays. For cards, it's authorized.
-          if (
-            mpPayment.payment_type_id === "ticket" ||
-            mpPayment.payment_type_id === "bank_transfer"
-          ) {
-            return {
-              action: PaymentActions.SUCCESSFUL,
-              data: { session_id: sessionId, amount },
-            }
-          }
-          return {
-            action: PaymentActions.AUTHORIZED,
-            data: { session_id: sessionId, amount },
-          }
-
-        case "authorized":
-          return {
-            action: PaymentActions.AUTHORIZED,
-            data: { session_id: sessionId, amount },
-          }
-
-        case "pending":
-        case "in_process":
-        case "in_mediation":
-          return {
-            action: PaymentActions.PENDING,
-            data: { session_id: sessionId, amount },
-          }
-
-        case "rejected":
-          return {
-            action: PaymentActions.FAILED,
-            data: { session_id: sessionId, amount },
-          }
-
-        case "cancelled":
-          return {
-            action: PaymentActions.CANCELED,
-            data: { session_id: sessionId, amount },
-          }
-
-        case "refunded":
-        case "charged_back":
-          return {
-            action: PaymentActions.CANCELED,
-            data: { session_id: sessionId, amount },
-          }
-
-        default:
-          return { action: PaymentActions.NOT_SUPPORTED }
-      }
-    } catch (error: any) {
-      this.logger_.error(
-        `MercadoPago webhook error: ${error.message || error}`
-      )
-      return {
-        action: PaymentActions.FAILED,
-        data: {
-          session_id: "",
-          amount: new BigNumber(0),
-        },
-      }
-    }
+    // The 2.13.1 generic subscriber receives no query string. Only the dedicated
+    // HTTP handler can verify the signed data.id and process this provider's events.
+    return { action: PaymentActions.NOT_SUPPORTED }
   }
 }
 
