@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { createHmac, timingSafeEqual } from "node:crypto"
 import { BigNumber, MathBN, PaymentActions } from "@medusajs/framework/utils"
 import type { PaymentSessionDTO, WebhookActionResult } from "@medusajs/framework/types"
-import type { Payment } from "mercadopago"
+import type { MercadoPagoPayment } from "./payment-intent"
 
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000
 const PROVIDER_ID = "pp_mercadopago_mercadopago"
@@ -82,8 +82,7 @@ export function verifyNotification({
 }
 
 type Session = Pick<PaymentSessionDTO, "id" | "provider_id" | "currency_code" | "amount" | "data">
-type RemotePayment = Pick<Awaited<ReturnType<Payment["get"]>>,
-  "id" | "collector_id" | "live_mode" | "status" | "metadata" | "currency_id" | "transaction_amount">
+type RemotePayment = MercadoPagoPayment
 type Checkpoint = "authorized" | "captured" | "refunded" | "charged_back"
 type Ledger = (paymentId: string, run: (
   applied: ReadonlySet<string>,
@@ -94,7 +93,8 @@ type PaymentWebhookDependencies = {
   collectorId: string
   liveMode: boolean
   lookupPayment: (paymentId: string) => Promise<RemotePayment>
-  findSession: (sessionId: string) => Promise<Session | undefined>
+  findSession: (sessionId: string, remote: RemotePayment) => Promise<Session | undefined>
+  observeRejection?: (remote: RemotePayment) => Promise<void>
   processPayment: (result: WebhookActionResult) => Promise<void>
   withLedger: Ledger
   warn: (code: string) => void
@@ -117,6 +117,7 @@ export async function processVerifiedNotification(
       const checkpoint = remote.status === "approved" ? "captured" : remote.status
       if (checkpoint !== "captured" && checkpoint !== "authorized" &&
           checkpoint !== "refunded" && checkpoint !== "charged_back") {
+        if (checkpoint === "rejected") await deps.observeRejection?.(remote)
         return
       }
       if (applied.has(checkpoint) || (checkpoint === "authorized" && applied.has("captured")) ||
@@ -131,7 +132,7 @@ export async function processVerifiedNotification(
         return
       }
 
-      const session = await deps.findSession(sessionId)
+      const session = await deps.findSession(sessionId, remote)
       // A provider notification may race creation of the local payment data.
       if (!session || !paymentIdentifier(session.data?.id)) {
         throw new Error("session_unavailable")

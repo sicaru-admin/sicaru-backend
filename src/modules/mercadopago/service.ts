@@ -1,5 +1,6 @@
 import {
   AbstractPaymentProvider,
+  MathBN,
   PaymentActions,
   PaymentSessionStatus,
 } from "@medusajs/framework/utils"
@@ -25,16 +26,15 @@ import type {
   UpdatePaymentOutput,
   WebhookActionResult,
 } from "@medusajs/framework/types"
-import crypto from "crypto"
 import { MercadoPagoConfig, Payment, PaymentRefund } from "mercadopago"
-import type { MercadoPagoOptions, MercadoPagoPaymentData } from "./types"
-import { webhookReconciliation } from "./webhook"
+import type { MercadoPagoOptions } from "./types"
+import { dispatchRefund, refundIntent } from "./refund-intent"
+import { paymentIdentifier, webhookReconciliation } from "./webhook"
+import { reserveMercadoPagoSession } from "./payment-intent"
 import {
   mapMPStatusToMedusa,
   isOxxoPayment,
   isOfflinePayment,
-  validateOxxoAmount,
-  getOxxoExpirationDate,
 } from "./utils"
 
 type InjectedDependencies = {
@@ -72,103 +72,15 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
     this.refund_ = new PaymentRefund(this.client_)
   }
 
-  async initiatePayment(
-    input: InitiatePaymentInput
-  ): Promise<InitiatePaymentOutput> {
-    const { amount, currency_code, data, context } = input
-    const paymentMethodId = data?.payment_method_id as string | undefined
-    const amountNumber = Number(amount)
-
-    // OXXO amount validation
-    if (paymentMethodId === "oxxo") {
-      validateOxxoAmount(amountNumber)
+  async initiatePayment(input: InitiatePaymentInput): Promise<InitiatePaymentOutput> {
+    const attemptId = reserveMercadoPagoSession.getStore()
+    if (!attemptId || input.data?.sicaru_attempt_id !== attemptId) {
+      throw new Error("Mercado Pago requires a reserved payment attempt")
     }
-
-    const sessionId = data?.session_id as string | undefined
-
-    const paymentBody: Record<string, unknown> = {
-      transaction_amount: amountNumber,
-      description: (data?.description as string) || "Sicaru Payment",
-      payer: {
-        email:
-          (data?.payer_email as string) ||
-          context?.customer?.email ||
-          "customer@example.com",
-        ...(data?.payer_identification
-          ? { identification: data.payer_identification }
-          : {}),
-      },
-      metadata: {
-        session_id: sessionId,
-      },
-    }
-
-    // Card payments require a token from the frontend
-    if (data?.token) {
-      paymentBody.token = data.token
-      paymentBody.payment_method_id = paymentMethodId
-      paymentBody.installments = (data?.installments as number) || 1
-      // Cards use manual capture by default so admin can review
-      paymentBody.capture = false
-    } else if (
-      paymentMethodId === "oxxo" ||
-      paymentMethodId === "spei" ||
-      paymentMethodId === "clabe" ||
-      paymentMethodId === "bancomer" ||
-      paymentMethodId === "banamex"
-    ) {
-      // Map "spei" convenience name to the actual MP payment method ID
-      paymentBody.payment_method_id =
-        paymentMethodId === "spei" ? "clabe" : paymentMethodId
-      // Set expiration for offline payments
-      paymentBody.date_of_expiration = getOxxoExpirationDate()
-    }
-
-    // Mercado Pago delivers to the server-owned URL configured in its webhooks dashboard.
-    try {
-      const idempotencyKey =
-        (context?.idempotency_key as string) || crypto.randomUUID()
-      const mpPayment = await this.payment_.create({
-        body: paymentBody as any,
-        requestOptions: { idempotencyKey },
-      })
-
-      const responseData: MercadoPagoPaymentData = {
-        id: mpPayment.id!,
-        payment_method_id: mpPayment.payment_method_id,
-        payment_type_id: mpPayment.payment_type_id,
-        mp_status: mpPayment.status,
-        transaction_amount: mpPayment.transaction_amount,
-        currency_id: mpPayment.currency_id,
-        session_id: sessionId,
-      }
-
-      // For OXXO: extract voucher/barcode data
-      if (paymentMethodId === "oxxo") {
-        responseData.voucher_url =
-          mpPayment.transaction_details?.external_resource_url
-        responseData.barcode =
-          mpPayment.transaction_details?.barcode?.content
-        responseData.reference =
-          mpPayment.point_of_interaction?.transaction_data?.ticket_url
-        responseData.expiration_date = mpPayment.date_of_expiration
-      }
-
-      // For SPEI: extract transfer URL
-      if (paymentMethodId === "spei") {
-        responseData.voucher_url =
-          mpPayment.transaction_details?.external_resource_url
-        responseData.expiration_date = mpPayment.date_of_expiration
-      }
-
-      return {
-        id: String(mpPayment.id),
-        status: mapMPStatusToMedusa(mpPayment.status || "pending"),
-        data: responseData as unknown as Record<string, unknown>,
-      }
-    } catch {
-      this.logger_.error("MercadoPago initiatePayment failed")
-      throw new Error("MercadoPago initiatePayment failed")
+    return {
+      id: attemptId,
+      status: PaymentSessionStatus.PENDING,
+      data: { sicaru_attempt_id: attemptId },
     }
   }
 
@@ -231,73 +143,68 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
     }
   }
 
-  async refundPayment(
-    input: RefundPaymentInput
-  ): Promise<RefundPaymentOutput> {
-    const mpPaymentId = input.data?.id as string | number | undefined
-
-    if (!mpPaymentId) {
-      throw new Error("No MercadoPago payment ID to refund")
-    }
-
-    // OXXO payments cannot be refunded through the API
+  async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     if (isOxxoPayment(input.data)) {
-      throw new Error(
-        "OXXO payments cannot be refunded automatically. " +
-          "A manual bank transfer refund is required. " +
-          "Please contact the customer for their bank details."
-      )
+      throw new Error("OXXO refunds require separate reconciliation")
+    }
+    const intent = refundIntent.getStore()
+    const remoteId = paymentIdentifier(input.data?.id)
+    const nativeRefundId = input.context?.idempotency_key
+    if (process.env.MERCADOPAGO_REFUNDS_ENABLED !== "true" ||
+        !intent || !remoteId || !nativeRefundId || !Number.isSafeInteger(Number(remoteId))) {
+      throw new Error("Mercado Pago refund requires an enabled, keyed Admin request")
     }
 
-    try {
-      const refundAmount = Number(input.amount)
-      const refundResult = await this.refund_.create({
-        payment_id: Number(mpPaymentId),
-        body: { amount: refundAmount },
-      })
-
-      return {
-        data: {
-          ...(input.data || {}),
-          mp_status: "refunded",
-          refund_id: refundResult.id,
-        },
-      }
-    } catch (error: any) {
-      throw new Error(
-        `MercadoPago refundPayment failed: ${error.message || error}`
-      )
+    const refundAmount = MathBN.convert(input.amount)
+    if (!refundAmount.isFinite() || !refundAmount.isPositive() || (refundAmount.decimalPlaces() ?? 0) > 2) {
+      throw new Error("Invalid Mercado Pago refund amount")
     }
+    const amount = refundAmount.toNumber()
+    if (!Number.isFinite(amount) || !refundAmount.eq(amount)) {
+      throw new Error("Mercado Pago refund amount cannot be represented safely")
+    }
+    const refundId = await dispatchRefund(intent, this.refund_, remoteId, nativeRefundId, amount)
+    return { data: { ...input.data, refund_id: refundId } }
   }
 
-  async cancelPayment(
-    input: CancelPaymentInput
-  ): Promise<CancelPaymentOutput> {
+  async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
     if (webhookReconciliation.getStore()) {
       throw new Error("Webhook cancellation requires financial reconciliation")
     }
-    const mpPaymentId = input.data?.id as string | number | undefined
-
-    if (!mpPaymentId) {
-      return { data: input.data }
-    }
-
-    try {
-      await this.payment_.cancel({ id: String(mpPaymentId) })
-
-      return {
-        data: {
-          ...(input.data || {}),
-          mp_status: "cancelled",
-        },
+    const remoteId = paymentIdentifier(input.data?.id)
+    if (!remoteId) {
+      if (input.data?.id || input.data?.sicaru_attempt_id) {
+        throw new Error("Mercado Pago cancellation requires a reconciled payment ID")
       }
-    } catch (error: any) {
-      // If already cancelled, don't throw
-      this.logger_.error(
-        `MercadoPago cancelPayment error: ${error.message || error}`
-      )
       return { data: input.data }
     }
+
+    const checkStatus = async () => {
+      const payment = await this.payment_.get({ id: remoteId })
+      if (paymentIdentifier(payment.id) !== remoteId || !payment.status) {
+        throw new Error("Mercado Pago cancellation confirmation mismatch")
+      }
+      return payment.status
+    }
+    const status = await checkStatus().catch(() => {
+      throw new Error("Mercado Pago cancellation status could not be confirmed")
+    })
+    if (status === "cancelled" || status === "rejected") {
+      return { data: { ...input.data, mp_status: status } }
+    }
+    if (!["authorized", "pending", "in_process"].includes(status)) {
+      throw new Error("Mercado Pago payment cannot be cancelled in its current status")
+    }
+
+    const requestOptions = { idempotencyKey: `cancel-${remoteId}`, retries: 0 }
+    // A timeout or a concurrent cancellation can still have changed the PSP.
+    // Only a fresh, correlated read allows Medusa to mark its payment cancelled.
+    await this.payment_.cancel({ id: remoteId, requestOptions }).catch(() => undefined)
+    const confirmed = await checkStatus().catch(() => undefined)
+    if (confirmed !== "cancelled") {
+      throw new Error("Mercado Pago cancellation result is uncertain and requires reconciliation")
+    }
+    return { data: { ...input.data, mp_status: confirmed } }
   }
 
   async deletePayment(

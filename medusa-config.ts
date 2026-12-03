@@ -27,6 +27,7 @@ module.exports = defineConfig({
     backendUrl: process.env.MEDUSA_BACKEND_URL || "http://localhost:9000",
   },
   modules: [
+    { resolve: "./src/modules/mercadopago-payment-attempt" },
     { resolve: "./src/modules/mercadopago-webhook-receipt" },
     {
       resolve: "@medusajs/medusa/payment",

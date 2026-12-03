@@ -2,7 +2,7 @@ name: Seed safety
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "codex/mercadopago-webhook-seguro"]
 
 permissions:
   contents: read

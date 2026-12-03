@@ -5,6 +5,7 @@ import { ContainerRegistrationKeys, Modules, PaymentActions } from "@medusajs/fr
 import { completeCartWorkflow, processPaymentWorkflow } from "@medusajs/medusa/core-flows"
 import { MercadoPagoConfig, Payment } from "mercadopago"
 import { paymentIdentifier, processVerifiedNotification, verifyNotification, webhookReconciliation } from "../modules/mercadopago/webhook"
+import { recoverDispatchedWebhook } from "./mercadopago-attempt-store"
 
 type Transaction = {
   raw: (query: string, bindings: string[]) => Promise<{ rows: Record<string, unknown>[] }>
@@ -105,10 +106,17 @@ export async function mercadoPagoWebhook(req: MedusaRequest, res: MedusaResponse
     collectorId,
     liveMode: sandbox === "false",
     lookupPayment: (id) => client.get({ id }),
-    findSession: async (id) => {
+    findSession: async (id, remote) => {
       const service = req.scope.resolve<IPaymentModuleService>(Modules.PAYMENT)
       const [session] = await service.listPaymentSessions({ id }, { take: 1 })
-      return session
+      return session?.data?.id ? session :
+        await recoverDispatchedWebhook(req.scope, id, remote, collectorId, sandbox === "false")
+    },
+    observeRejection: async (remote) => {
+      const id = remote.metadata?.session_id
+      if (typeof id === "string") {
+        await recoverDispatchedWebhook(req.scope, id, remote, collectorId, sandbox === "false")
+      }
     },
     processPayment: async (input) => {
       await webhookReconciliation.run(true, () => reconcileMedusa(req.scope, input))
