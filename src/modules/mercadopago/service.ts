@@ -25,16 +25,14 @@ import type {
   UpdatePaymentOutput,
   WebhookActionResult,
 } from "@medusajs/framework/types"
-import crypto from "crypto"
 import { MercadoPagoConfig, Payment, PaymentRefund } from "mercadopago"
-import type { MercadoPagoOptions, MercadoPagoPaymentData } from "./types"
+import type { MercadoPagoOptions } from "./types"
 import { webhookReconciliation } from "./webhook"
+import { reserveMercadoPagoSession } from "./payment-intent"
 import {
   mapMPStatusToMedusa,
   isOxxoPayment,
   isOfflinePayment,
-  validateOxxoAmount,
-  getOxxoExpirationDate,
 } from "./utils"
 
 type InjectedDependencies = {
@@ -72,103 +70,15 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
     this.refund_ = new PaymentRefund(this.client_)
   }
 
-  async initiatePayment(
-    input: InitiatePaymentInput
-  ): Promise<InitiatePaymentOutput> {
-    const { amount, currency_code, data, context } = input
-    const paymentMethodId = data?.payment_method_id as string | undefined
-    const amountNumber = Number(amount)
-
-    // OXXO amount validation
-    if (paymentMethodId === "oxxo") {
-      validateOxxoAmount(amountNumber)
+  async initiatePayment(input: InitiatePaymentInput): Promise<InitiatePaymentOutput> {
+    const attemptId = reserveMercadoPagoSession.getStore()
+    if (!attemptId || input.data?.sicaru_attempt_id !== attemptId) {
+      throw new Error("Mercado Pago requires a reserved payment attempt")
     }
-
-    const sessionId = data?.session_id as string | undefined
-
-    const paymentBody: Record<string, unknown> = {
-      transaction_amount: amountNumber,
-      description: (data?.description as string) || "Sicaru Payment",
-      payer: {
-        email:
-          (data?.payer_email as string) ||
-          context?.customer?.email ||
-          "customer@example.com",
-        ...(data?.payer_identification
-          ? { identification: data.payer_identification }
-          : {}),
-      },
-      metadata: {
-        session_id: sessionId,
-      },
-    }
-
-    // Card payments require a token from the frontend
-    if (data?.token) {
-      paymentBody.token = data.token
-      paymentBody.payment_method_id = paymentMethodId
-      paymentBody.installments = (data?.installments as number) || 1
-      // Cards use manual capture by default so admin can review
-      paymentBody.capture = false
-    } else if (
-      paymentMethodId === "oxxo" ||
-      paymentMethodId === "spei" ||
-      paymentMethodId === "clabe" ||
-      paymentMethodId === "bancomer" ||
-      paymentMethodId === "banamex"
-    ) {
-      // Map "spei" convenience name to the actual MP payment method ID
-      paymentBody.payment_method_id =
-        paymentMethodId === "spei" ? "clabe" : paymentMethodId
-      // Set expiration for offline payments
-      paymentBody.date_of_expiration = getOxxoExpirationDate()
-    }
-
-    // Mercado Pago delivers to the server-owned URL configured in its webhooks dashboard.
-    try {
-      const idempotencyKey =
-        (context?.idempotency_key as string) || crypto.randomUUID()
-      const mpPayment = await this.payment_.create({
-        body: paymentBody as any,
-        requestOptions: { idempotencyKey },
-      })
-
-      const responseData: MercadoPagoPaymentData = {
-        id: mpPayment.id!,
-        payment_method_id: mpPayment.payment_method_id,
-        payment_type_id: mpPayment.payment_type_id,
-        mp_status: mpPayment.status,
-        transaction_amount: mpPayment.transaction_amount,
-        currency_id: mpPayment.currency_id,
-        session_id: sessionId,
-      }
-
-      // For OXXO: extract voucher/barcode data
-      if (paymentMethodId === "oxxo") {
-        responseData.voucher_url =
-          mpPayment.transaction_details?.external_resource_url
-        responseData.barcode =
-          mpPayment.transaction_details?.barcode?.content
-        responseData.reference =
-          mpPayment.point_of_interaction?.transaction_data?.ticket_url
-        responseData.expiration_date = mpPayment.date_of_expiration
-      }
-
-      // For SPEI: extract transfer URL
-      if (paymentMethodId === "spei") {
-        responseData.voucher_url =
-          mpPayment.transaction_details?.external_resource_url
-        responseData.expiration_date = mpPayment.date_of_expiration
-      }
-
-      return {
-        id: String(mpPayment.id),
-        status: mapMPStatusToMedusa(mpPayment.status || "pending"),
-        data: responseData as unknown as Record<string, unknown>,
-      }
-    } catch {
-      this.logger_.error("MercadoPago initiatePayment failed")
-      throw new Error("MercadoPago initiatePayment failed")
+    return {
+      id: attemptId,
+      status: PaymentSessionStatus.PENDING,
+      data: { sicaru_attempt_id: attemptId },
     }
   }
 
@@ -278,7 +188,7 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
     }
     const mpPaymentId = input.data?.id as string | number | undefined
 
-    if (!mpPaymentId) {
+    if (!mpPaymentId || input.data?.mp_status === "rejected") {
       return { data: input.data }
     }
 
