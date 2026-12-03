@@ -1,5 +1,6 @@
 import {
   AbstractPaymentProvider,
+  MathBN,
   PaymentActions,
   PaymentSessionStatus,
 } from "@medusajs/framework/utils"
@@ -27,7 +28,8 @@ import type {
 } from "@medusajs/framework/types"
 import { MercadoPagoConfig, Payment, PaymentRefund } from "mercadopago"
 import type { MercadoPagoOptions } from "./types"
-import { webhookReconciliation } from "./webhook"
+import { dispatchRefund, refundIntent } from "./refund-intent"
+import { paymentIdentifier, webhookReconciliation } from "./webhook"
 import { reserveMercadoPagoSession } from "./payment-intent"
 import {
   mapMPStatusToMedusa,
@@ -141,73 +143,68 @@ class MercadoPagoProviderService extends AbstractPaymentProvider<MercadoPagoOpti
     }
   }
 
-  async refundPayment(
-    input: RefundPaymentInput
-  ): Promise<RefundPaymentOutput> {
-    const mpPaymentId = input.data?.id as string | number | undefined
-
-    if (!mpPaymentId) {
-      throw new Error("No MercadoPago payment ID to refund")
-    }
-
-    // OXXO payments cannot be refunded through the API
+  async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     if (isOxxoPayment(input.data)) {
-      throw new Error(
-        "OXXO payments cannot be refunded automatically. " +
-          "A manual bank transfer refund is required. " +
-          "Please contact the customer for their bank details."
-      )
+      throw new Error("OXXO refunds require separate reconciliation")
+    }
+    const intent = refundIntent.getStore()
+    const remoteId = paymentIdentifier(input.data?.id)
+    const nativeRefundId = input.context?.idempotency_key
+    if (process.env.MERCADOPAGO_REFUNDS_ENABLED !== "true" ||
+        !intent || !remoteId || !nativeRefundId || !Number.isSafeInteger(Number(remoteId))) {
+      throw new Error("Mercado Pago refund requires an enabled, keyed Admin request")
     }
 
-    try {
-      const refundAmount = Number(input.amount)
-      const refundResult = await this.refund_.create({
-        payment_id: Number(mpPaymentId),
-        body: { amount: refundAmount },
-      })
-
-      return {
-        data: {
-          ...(input.data || {}),
-          mp_status: "refunded",
-          refund_id: refundResult.id,
-        },
-      }
-    } catch (error: any) {
-      throw new Error(
-        `MercadoPago refundPayment failed: ${error.message || error}`
-      )
+    const refundAmount = MathBN.convert(input.amount)
+    if (!refundAmount.isFinite() || !refundAmount.isPositive() || (refundAmount.decimalPlaces() ?? 0) > 2) {
+      throw new Error("Invalid Mercado Pago refund amount")
     }
+    const amount = refundAmount.toNumber()
+    if (!Number.isFinite(amount) || !refundAmount.eq(amount)) {
+      throw new Error("Mercado Pago refund amount cannot be represented safely")
+    }
+    const refundId = await dispatchRefund(intent, this.refund_, remoteId, nativeRefundId, amount)
+    return { data: { ...input.data, refund_id: refundId } }
   }
 
-  async cancelPayment(
-    input: CancelPaymentInput
-  ): Promise<CancelPaymentOutput> {
+  async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
     if (webhookReconciliation.getStore()) {
       throw new Error("Webhook cancellation requires financial reconciliation")
     }
-    const mpPaymentId = input.data?.id as string | number | undefined
-
-    if (!mpPaymentId || input.data?.mp_status === "rejected") {
-      return { data: input.data }
-    }
-
-    try {
-      await this.payment_.cancel({ id: String(mpPaymentId) })
-
-      return {
-        data: {
-          ...(input.data || {}),
-          mp_status: "cancelled",
-        },
+    const remoteId = paymentIdentifier(input.data?.id)
+    if (!remoteId) {
+      if (input.data?.id || input.data?.sicaru_attempt_id) {
+        throw new Error("Mercado Pago cancellation requires a reconciled payment ID")
       }
-    } catch (error: any) {
-      // If already cancelled, don't throw
-      this.logger_.error(
-        `MercadoPago cancelPayment error: ${error.message || error}`
-      )
       return { data: input.data }
     }
+
+    const checkStatus = async () => {
+      const payment = await this.payment_.get({ id: remoteId })
+      if (paymentIdentifier(payment.id) !== remoteId || !payment.status) {
+        throw new Error("Mercado Pago cancellation confirmation mismatch")
+      }
+      return payment.status
+    }
+    const status = await checkStatus().catch(() => {
+      throw new Error("Mercado Pago cancellation status could not be confirmed")
+    })
+    if (status === "cancelled" || status === "rejected") {
+      return { data: { ...input.data, mp_status: status } }
+    }
+    if (!["authorized", "pending", "in_process"].includes(status)) {
+      throw new Error("Mercado Pago payment cannot be cancelled in its current status")
+    }
+
+    const requestOptions = { idempotencyKey: `cancel-${remoteId}`, retries: 0 }
+    // A timeout or a concurrent cancellation can still have changed the PSP.
+    // Only a fresh, correlated read allows Medusa to mark its payment cancelled.
+    await this.payment_.cancel({ id: remoteId, requestOptions }).catch(() => undefined)
+    const confirmed = await checkStatus().catch(() => undefined)
+    if (confirmed !== "cancelled") {
+      throw new Error("Mercado Pago cancellation result is uncertain and requires reconciliation")
+    }
+    return { data: { ...input.data, mp_status: confirmed } }
   }
 
   async deletePayment(
